@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import { exec } from "child_process";
 import { promisify } from "util";
@@ -24,6 +25,7 @@ const PADDING_SEC = 0.5;
 interface RenderJob {
   status: 'rendering' | 'done' | 'error';
   progress?: string;
+  callbackUrl?: string;
   result?: {
     videoUrl: string;
     fileName: string;
@@ -186,7 +188,7 @@ async function generateTTS(text: string, filepath: string): Promise<void> {
       input: text,
       voice: "alloy",
       response_format: "mp3",
-      speed: 1.35,
+      speed: 1.5,
     }),
   });
 
@@ -249,7 +251,7 @@ interface RenderRequest {
 }
 
 app.post("/render", authMiddleware, async (req, res) => {
-  const { title, dateRange, intro, slides, outro } = req.body as RenderRequest;
+  const { title, dateRange, intro, slides, outro, callbackUrl } = req.body as RenderRequest & { callbackUrl?: string };
 
   if (!title || !intro || !slides?.length || !outro) {
     res.status(400).json({ error: "Missing required fields: title, intro, slides, outro" });
@@ -257,7 +259,7 @@ app.post("/render", authMiddleware, async (req, res) => {
   }
 
   const jobId = randomUUID();
-  jobs.set(jobId, { status: 'rendering', progress: 'starting' });
+  jobs.set(jobId, { status: 'rendering', progress: 'starting', callbackUrl });
 
   // Fire-and-forget: start rendering asynchronously
   renderAsync(jobId, { title, dateRange, intro, slides, outro });
@@ -373,7 +375,7 @@ async function renderAsync(jobId: string, input: RenderRequest) {
 
     const { stdout, stderr } = await execAsync(
       `npx remotion render src/index.ts NewsDigest "${outPath}" --props="${propsPath}"`,
-      { cwd: path.resolve("."), timeout: 600_000 },
+      { cwd: path.resolve("."), timeout: 600_000, maxBuffer: 500 * 1024 * 1024 },
     );
 
     if (stderr) {
@@ -403,6 +405,11 @@ async function renderAsync(jobId: string, input: RenderRequest) {
       durationSeconds: videoDur,
       renderTimeSeconds: parseFloat(elapsed),
     };
+
+    // Fire callback if provided
+    if (job.callbackUrl) {
+      fireCallback(job.callbackUrl, { status: 'done', ...job.result });
+    }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[render] Job ${jobId} — Error:`, message);
@@ -410,7 +417,26 @@ async function renderAsync(jobId: string, input: RenderRequest) {
     if (job) {
       job.status = 'error';
       job.error = message;
+      if (job.callbackUrl) {
+        fireCallback(job.callbackUrl, { status: 'error', error: message });
+      }
     }
+  }
+}
+
+async function fireCallback(url: string, body: Record<string, unknown>) {
+  try {
+    // n8n webhook-waiting: use GET with query params (POST gets 504 behind proxy)
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(body)) {
+      qs.set(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+    }
+    const fullUrl = `${url}?${qs.toString()}`;
+    console.log(`[callback] GET ${fullUrl}`);
+    const resp = await fetch(fullUrl, { method: 'GET' });
+    console.log(`[callback] Response: ${resp.status}`);
+  } catch (err) {
+    console.error(`[callback] Failed:`, err instanceof Error ? err.message : err);
   }
 }
 
@@ -429,7 +455,7 @@ app.get("/render/status/:jobId", authMiddleware, (req, res) => {
     res.json({ status: 'done', ...job.result });
     jobs.delete(req.params.jobId);
   } else if (job.status === 'error') {
-    res.status(500).json({ status: 'error', error: job.error });
+    res.json({ status: 'error', error: job.error });
     jobs.delete(req.params.jobId);
   } else {
     res.json({ status: 'rendering', progress: job.progress });
